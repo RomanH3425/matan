@@ -1,0 +1,732 @@
+<!doctype html>
+<html lang="hy">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Լսել ուրվագիծը</title>
+  <style>
+    body { max-width: 720px; margin: 24px auto; padding: 0 12px; font-family: sans-serif; }
+    canvas { width: 320px; max-width: 100%; height: auto; border: 1px solid black; image-rendering: pixelated; }
+    #drawing { touch-action: none; }
+    audio { display: block; max-width: 100%; margin-bottom: 12px; }
+    #save-png { margin-left: 12px; }
+  </style>
+</head>
+<body>
+  <h1>Լսել ուրվագիծը</h1>
+  <p>Նկարիր կամ բացիր պատկեր։ Դրանից կստեղծվի WAV ֆայլ։</p>
+  <p><label>Պատկեր <input id="image-file" type="file" accept="image/*"></label></p>
+  <p><label>Գույն <input id="color" type="color" value="#ed653d"></label>
+    <label><input id="gray" type="checkbox"> Սևուսպիտակ</label>
+    <a href="#" id="clear">Մաքրել</a></p>
+  <canvas id="drawing" width="80" height="48" aria-label="Նկարելու դաշտ"></canvas>
+
+  <h2>WAV և վերականգնված պատկեր</h2>
+  <p><label>Բացել WAV <input id="wav-file" type="file" accept=".wav,audio/wav"></label></p>
+  <p><button type="button" id="mic">Լսել խոսափողով</button></p>
+  <p id="mic-status" role="status"></p>
+  <audio id="player" controls></audio>
+  <canvas id="result" width="80" height="48" aria-label="Վերականգնված պատկեր"></canvas>
+  <p id="channel" hidden></p>
+  <p>
+    <a id="save-wav" download="sound.wav" hidden>Ներբեռնել WAV</a>
+    <a id="save-png" download="image.png" hidden>Ներբեռնել PNG</a>
+  </p>
+  <p id="message" role="status"></p>
+
+  <script>
+    const width = 80;
+    const height = 48;
+    const rate = 48000;
+    const frame = 2400;
+    const oldFirstBin = 15;
+    const firstBin = 45;
+    const seconds = width * frame / rate;
+    const gain = 0.9 / height;
+    const count = width * height;
+    const marker = [0, 1, 1, 0, 1, 0, 0, 1];
+    const markerHz = [1700, 2300];
+    const modeFrames = 2;
+    const bandMarker = [1, 0];
+    const quietFrames = 2;
+    const calibrationFrames = 4;
+    const oldPrefix = (marker.length + modeFrames + calibrationFrames) * frame;
+    const prefixSamples = oldPrefix + (bandMarker.length + quietFrames) * frame;
+    const detectStep = frame / 5;
+    const $ = id => document.getElementById(id);
+    const drawing = $("drawing");
+    const result = $("result");
+    const player = $("player");
+    const original = new Uint8Array(count * 3);
+    let restored = new Uint8Array(count * 3);
+    let tracks = 0;
+    let introSeconds = 0;
+    let audioUrl;
+    let previousPoint;
+    let hasImage = false;
+    let pending = 0;
+    let animation = 0;
+    let started = false;
+    let lastColumn = -1;
+    let mic = null;
+
+    // Յուրաքանչյուր տողին համապատասխանում է մեկ հաճախականություն։
+    function makeBand(first) {
+      const sine = [], cosine = [];
+      for (let row = 0; row < height; row++) {
+        const bin = first + height - 1 - row;
+        const s = [], c = [];
+        for (let n = 0; n < frame; n++) {
+          const angle = 2 * Math.PI * bin * n / frame;
+          s.push(Math.sin(angle));
+          c.push(Math.cos(angle));
+        }
+        sine.push(s);
+        cosine.push(c);
+      }
+      return {sine, cosine};
+    }
+    const oldBand = makeBand(oldFirstBin);
+    const band = makeBand(firstBin);
+
+    function brightness(pixels, i) {
+      return Math.round(0.213 * pixels[i] + 0.715 * pixels[i + 1] + 0.072 * pixels[i + 2]);
+    }
+
+    function show(canvas, pixels, gray = false, columns = Infinity, sequential = false) {
+      const ctx = canvas.getContext("2d");
+      const image = ctx.createImageData(width, height);
+      for (let i = 0; i < count; i++) {
+        for (let color = 0; color < 3; color++) {
+          let value = pixels[i * 3 + color];
+          if (gray) value = brightness(pixels, i * 3);
+          const position = i % width + (sequential ? color * width : 0);
+          if (position >= columns) value = 0;
+          image.data[i * 4 + color] = value;
+        }
+        image.data[i * 4 + 3] = 255;
+      }
+      ctx.putImageData(image, 0, 0);
+    }
+
+    function encode(pixels, channels) {
+      const size = (prefixSamples + width * frame * channels) * 2;
+      const bytes = new ArrayBuffer(64 + size);
+      const view = new DataView(bytes);
+      function text(at, word) {
+        for (let i = 0; i < word.length; i++) view.setUint8(at + i, word.charCodeAt(i));
+      }
+      text(0, "RIFF");
+      view.setUint32(4, size + 56, true);
+      text(8, "WAVEfmt ");
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, rate, true);
+      view.setUint32(28, rate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      text(36, "pIMG");
+      view.setUint32(40, 12, true);
+      view.setUint16(44, 3, true);
+      view.setUint16(46, width, true);
+      view.setUint16(48, height, true);
+      view.setUint16(50, frame, true);
+      view.setUint16(52, firstBin, true);
+      if (channels === 3) view.setUint16(54, 3, true);
+      text(56, "data");
+      view.setUint32(60, size, true);
+
+      let at = 64;
+      const rgb = channels === 3 ? 1 : 0;
+      // Մեկնարկային նոտաներից հետո երկու նոտա նշում են գունային ռեժիմը։
+      for (const bit of [...marker, rgb, 1 - rgb, ...bandMarker]) {
+        const frequency = markerHz[bit];
+        for (let n = 0; n < frame; n++) {
+          const sample = 0.3 * Math.sin(2 * Math.PI * frequency * n / rate);
+          view.setInt16(at, Math.round(32767 * sample), true);
+          at += 2;
+        }
+      }
+      at += quietFrames * frame * 2;
+      // Հայտնի լայնույթով նոտաներն օգնում են չափել բարձրախոսի և խոսափողի ազդեցությունը։
+      const calibration = new Float64Array(frame);
+      for (let row = 0; row < height; row++) {
+        const sign = row % 4 < 2 ? 1 : -1;
+        for (let n = 0; n < frame; n++) calibration[n] += sign * gain * band.sine[row][n];
+      }
+      for (let i = 0; i < calibrationFrames; i++) {
+        for (const sample of calibration) {
+          view.setInt16(at, Math.round(32767 * sample), true);
+          at += 2;
+        }
+      }
+
+      // Գունավոր ձայնում նախ գրվում է կարմիրը, հետո՝ կանաչը և կապույտը։
+      for (let color = 0; color < channels; color++) {
+        for (let col = 0; col < width; col++) {
+          const samples = new Float64Array(frame);
+          for (let row = 0; row < height; row++) {
+            const i = (row * width + col) * 3;
+            const value = channels === 1 ? brightness(pixels, i) : pixels[i + color];
+            const amplitude = value * gain / 255;
+            for (let n = 0; n < frame; n++) samples[n] += amplitude * band.sine[row][n];
+          }
+          for (const sample of samples) {
+            view.setInt16(at, Math.round(32767 * sample), true);
+            at += 2;
+          }
+        }
+      }
+      return bytes;
+    }
+
+    function readHeader(bytes) {
+      const view = new DataView(bytes);
+      const word = at => String.fromCharCode(...new Uint8Array(bytes, at, 4));
+      if (bytes.byteLength < 44 || word(0) !== "RIFF" || word(8) !== "WAVE") {
+        throw Error("Ընտրիր WAV ֆայլ։");
+      }
+      let validFormat = false;
+      let channels = 0;
+      let prefix = 0;
+      let packetBand = oldBand;
+      let start = 0;
+      let size = 0;
+      for (let at = 12; at + 8 <= bytes.byteLength;) {
+        const tag = word(at);
+        const length = view.getUint32(at + 4, true);
+        const body = at + 8;
+        if (body + length > bytes.byteLength) throw Error("WAV ֆայլը թերի է։");
+        if (tag === "fmt " && length >= 16) {
+          validFormat = view.getUint16(body, true) === 1 &&
+            view.getUint16(body + 2, true) === 1 && view.getUint32(body + 4, true) === rate &&
+            view.getUint16(body + 14, true) === 16;
+        }
+        if (tag === "pIMG" && length >= 12 &&
+            view.getUint16(body + 2, true) === width && view.getUint16(body + 4, true) === height &&
+            view.getUint16(body + 6, true) === frame) {
+          const version = view.getUint16(body, true);
+          const code = view.getUint16(body + 10, true);
+          const bin = view.getUint16(body + 8, true);
+          const oldPacket = (version === 1 || version === 2) && bin === oldFirstBin;
+          const newPacket = version === 3 && bin === firstBin;
+          if (oldPacket || newPacket) {
+            if (code === 3) channels = 3;
+            if (code === 0) channels = 1;
+            prefix = version === 3 ? prefixSamples : version === 2 ? oldPrefix : 0;
+            packetBand = version === 3 ? band : oldBand;
+          }
+        }
+        if (tag === "data" && !start) {
+          start = body;
+          size = length;
+        }
+        at = body + length + length % 2;
+      }
+      if (validFormat && channels && size === (prefix + width * frame * channels) * 2) {
+        return { view, start: start + prefix * 2, channels, prefix, packetBand };
+      }
+      return null;
+    }
+
+    function decode({view, start, channels, packetBand}) {
+      const pixels = new Uint8Array(count * 3);
+      const scale = 2 * 255 / (frame * gain * 32768);
+      for (let color = 0; color < channels; color++) {
+        for (let col = 0; col < width; col++) {
+          const offset = start + (color * width + col) * frame * 2;
+          for (let row = 0; row < height; row++) {
+            let sum = 0;
+            for (let n = 0; n < frame; n++) {
+              sum += view.getInt16(offset + 2 * n, true) * packetBand.sine[row][n];
+            }
+            const value = Math.max(0, Math.min(255, Math.round(sum * scale)));
+            const i = (row * width + col) * 3;
+            if (channels === 1) pixels.fill(value, i, i + 3);
+            else pixels[i + color] = value;
+          }
+        }
+      }
+      return pixels;
+    }
+
+    async function spectrogram(bytes) {
+      const context = new OfflineAudioContext(1, 1, rate);
+      const audio = await context.decodeAudioData(bytes.slice(0));
+      const sound = audio.getChannelData(0);
+      const image = new Uint8Array(count * 3);
+      const length = Math.min(frame, sound.length);
+      for (let row = 0; row < height; row++) {
+        const frequency = 8000 * Math.pow(0.01, row / (height - 1));
+        const angle = 2 * Math.PI * frequency / rate;
+        const cosine = [];
+        const sine = [];
+        for (let n = 0; n < length; n++) {
+          const window = 0.5 - 0.5 * Math.cos(2 * Math.PI * n / length);
+          cosine.push(window * Math.cos(n * angle));
+          sine.push(window * Math.sin(n * angle));
+        }
+        for (let col = 0; col < width; col++) {
+          const start = Math.round(col * (sound.length - length) / (width - 1));
+          let a = 0;
+          let b = 0;
+          for (let n = 0; n < length; n++) {
+            a += sound[start + n] * cosine[n];
+            b += sound[start + n] * sine[n];
+          }
+          const level = 4 * Math.hypot(a, b) / length;
+          const db = 20 * Math.log10(Math.max(level, 0.000001));
+          const value = Math.max(0, Math.min(255, Math.round(255 * (db + 72) / 72)));
+          const i = (row * width + col) * 3;
+          image.fill(value, i, i + 3);
+        }
+      }
+      return image;
+    }
+
+    function showSound(bytes, pixels, channels, prefix = 0) {
+      stopScan();
+      started = false;
+      lastColumn = -1;
+      player.pause();
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
+      audioUrl = URL.createObjectURL(new Blob([bytes], {type: "audio/wav"}));
+      player.src = audioUrl;
+      restored = pixels;
+      tracks = channels;
+      introSeconds = prefix / rate;
+      show(result, restored, false, 0);
+      $("channel").hidden = true;
+      $("save-wav").href = audioUrl;
+      $("save-wav").hidden = false;
+      $("save-png").hidden = true;
+    }
+
+    function update() {
+      pending++;
+      stopMicrophone();
+      const gray = $("gray").checked;
+      show(drawing, original, gray);
+      if (!hasImage) return;
+      const bytes = encode(original, gray ? 1 : 3);
+      const header = readHeader(bytes);
+      showSound(bytes, decode(header), header.channels, header.prefix);
+      $("message").textContent = "";
+    }
+
+    function point(event) {
+      const box = drawing.getBoundingClientRect();
+      const x = Math.floor(width * (event.clientX - box.left) / box.width);
+      const y = Math.floor(height * (event.clientY - box.top) / box.height);
+      return [Math.max(0, Math.min(width - 1, x)), Math.max(0, Math.min(height - 1, y))];
+    }
+
+    function stroke(from, to) {
+      const color = Number("0x" + $("color").value.slice(1));
+      const steps = Math.max(1, Math.abs(to[0] - from[0]), Math.abs(to[1] - from[1]));
+      for (let step = 0; step <= steps; step++) {
+        const x = Math.round(from[0] + (to[0] - from[0]) * step / steps);
+        const y = Math.round(from[1] + (to[1] - from[1]) * step / steps);
+        original.set([color >> 16, color >> 8 & 255, color & 255], (y * width + x) * 3);
+      }
+      show(drawing, original, $("gray").checked);
+    }
+
+    drawing.onpointerdown = event => {
+      if (event.button !== 0 || previousPoint) return;
+      event.preventDefault();
+      drawing.setPointerCapture(event.pointerId);
+      pending++;
+      previousPoint = point(event);
+      stroke(previousPoint, previousPoint);
+    };
+    drawing.onpointermove = event => {
+      if (!previousPoint || !drawing.hasPointerCapture(event.pointerId)) return;
+      const next = point(event);
+      stroke(previousPoint, next);
+      previousPoint = next;
+    };
+    drawing.onlostpointercapture = () => {
+      if (!previousPoint) return;
+      previousPoint = null;
+      hasImage = true;
+      update();
+    };
+    $("gray").onchange = update;
+    $("clear").onclick = event => {
+      event.preventDefault();
+      pending++;
+      stopMicrophone();
+      stopScan();
+      started = false;
+      hasImage = false;
+      tracks = 0;
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
+      player.removeAttribute("src");
+      player.load();
+      original.fill(0);
+      restored.fill(0);
+      show(drawing, original);
+      show(result, restored);
+      $("channel").hidden = true;
+      $("save-wav").hidden = true;
+      $("save-png").hidden = true;
+      $("message").textContent = "";
+    };
+
+    $("image-file").onchange = async event => {
+      const file = event.target.files[0];
+      event.target.value = "";
+      if (!file) return;
+      const request = ++pending;
+      stopMicrophone();
+      try {
+        const bitmap = await createImageBitmap(file);
+        if (request !== pending) {
+          bitmap.close();
+          return;
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d", {willReadFrequently: true});
+        const scale = Math.min(width / bitmap.width, height / bitmap.height);
+        const w = Math.round(bitmap.width * scale);
+        const h = Math.round(bitmap.height * scale);
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(bitmap, Math.floor((width - w) / 2), Math.floor((height - h) / 2), w, h);
+        bitmap.close();
+        const data = ctx.getImageData(0, 0, width, height).data;
+        for (let i = 0; i < count; i++) original.set(data.subarray(i * 4, i * 4 + 3), i * 3);
+        hasImage = true;
+        update();
+      } catch {
+        if (request === pending) $("message").textContent = "Պատկերը չբացվեց։";
+      }
+    };
+
+    $("wav-file").onchange = async event => {
+      const file = event.target.files[0];
+      event.target.value = "";
+      if (!file) return;
+      const request = ++pending;
+      stopMicrophone();
+      try {
+        if (file.size > 32 * 1024 * 1024) throw Error("Ընտրիր մինչև 32 ՄԲ WAV ֆայլ։");
+        const bytes = await file.arrayBuffer();
+        const header = readHeader(bytes);
+        const pixels = header ? decode(header) : await spectrogram(bytes);
+        if (request !== pending) return;
+        showSound(bytes, pixels, header ? header.channels : 0, header ? header.prefix : 0);
+        $("message").textContent = "";
+      } catch {
+        if (request === pending) $("message").textContent = "WAV ֆայլը չբացվեց։";
+      }
+    };
+
+    function stopScan() {
+      cancelAnimationFrame(animation);
+    }
+
+    function drawProgress() {
+      if (!started || !player.duration) return;
+      if (player.currentTime < introSeconds) {
+        if (lastColumn !== -2) {
+          lastColumn = -2;
+          show(result, restored, false, 0);
+          $("channel").textContent = "Մեկնարկային ազդանշան";
+          $("channel").hidden = false;
+        }
+        return;
+      }
+      const rgb = tracks === 3;
+      const total = rgb ? width * 3 : width;
+      const played = player.currentTime - introSeconds;
+      const column = Math.min(total - 1, Math.floor(total * played / (player.duration - introSeconds)));
+      if (column === lastColumn) return;
+      lastColumn = column;
+      show(result, restored, false, column, rgb);
+      const ctx = result.getContext("2d");
+      ctx.fillStyle = "#ffdf49";
+      ctx.fillRect(column % width, 0, 1, height);
+      if (rgb) {
+        const names = ["Կարմիր", "Կանաչ", "Կապույտ"];
+        $("channel").textContent = names[Math.floor(column / width)];
+        $("channel").hidden = false;
+      } else {
+        $("channel").hidden = true;
+      }
+    }
+
+    function scan() {
+      drawProgress();
+      if (!player.paused && !player.ended) animation = requestAnimationFrame(scan);
+    }
+
+    player.onplay = () => {
+      stopScan();
+      stopMicrophone();
+      started = true;
+      lastColumn = -1;
+      $("save-png").hidden = true;
+      scan();
+    };
+    player.onpause = stopScan;
+    player.onseeked = () => {
+      if (!player.ended) drawProgress();
+    };
+    player.onended = () => {
+      stopScan();
+      if (!started) return;
+      $("channel").hidden = true;
+      show(result, restored);
+      $("save-png").href = result.toDataURL("image/png");
+      $("save-png").hidden = false;
+    };
+
+    const markerTones = markerHz.map(frequency => {
+      const sine = [], cosine = [];
+      for (let n = 0; n < frame; n++) {
+        const angle = 2 * Math.PI * frequency * n / rate;
+        sine.push(Math.sin(angle));
+        cosine.push(Math.cos(angle));
+      }
+      return {sine, cosine};
+    });
+
+    function magnitude(samples, start, sine, cosine, length = frame) {
+      let a = 0, b = 0;
+      for (let n = 0; n < length; n++) {
+        a += samples[start + n] * sine[n];
+        b += samples[start + n] * cosine[n];
+      }
+      return 2 * Math.hypot(a, b) / length;
+    }
+
+    function classify(samples, start, length) {
+      const a = magnitude(samples, start, markerTones[0].sine, markerTones[0].cosine, length);
+      const b = magnitude(samples, start, markerTones[1].sine, markerTones[1].cosine, length);
+      const peak = Math.max(a, b);
+      if (peak < 0.0005 || peak < 2 * Math.min(a, b)) return -1;
+      let energy = 0;
+      for (let n = 0; n < length; n++) energy += samples[start + n] ** 2;
+      if (peak < 0.8 * Math.sqrt(energy / length)) return -1;
+      return a > b ? 0 : 1;
+    }
+
+    function findMarker(capture) {
+      while ((capture.labels.length + 1) * detectStep <= capture.used) {
+        const at = capture.labels.length * detectStep;
+        capture.labels.push(classify(capture.samples, at, detectStep));
+      }
+      const span = marker.length * 5;
+      while (capture.search + span <= capture.labels.length) {
+        const at = capture.search++;
+        const matches = marker.every((bit, i) => {
+          const center = at + 5 * i + 2;
+          return capture.labels[center] === bit &&
+            (capture.labels[center - 1] === bit || capture.labels[center + 1] === bit);
+        });
+        if (matches) return at * detectStep;
+      }
+      return null;
+    }
+
+    function alignMarker(samples, approximate, used) {
+      const step = rate / 1000;
+      const from = Math.max(0, approximate - 3 * detectStep);
+      const to = Math.min(used - prefixSamples, approximate + 3 * detectStep);
+      let best = approximate, bestScore = -Infinity;
+      for (let start = from; start <= to; start += step) {
+        let score = 0;
+        for (let i = 0; i < marker.length; i++) {
+          const at = start + i * frame;
+          const right = markerTones[marker[i]];
+          const wrong = markerTones[1 - marker[i]];
+          score += magnitude(samples, at, right.sine, right.cosine);
+          score -= magnitude(samples, at, wrong.sine, wrong.cosine);
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          best = start;
+        }
+      }
+      return best;
+    }
+
+    function receive(capture, chunk) {
+      if (mic !== capture) return;
+      if (capture.used + chunk.length > capture.samples.length) {
+        stopMicrophone("Ազդանշանը չի ավարտվել։ Փորձիր նորից։");
+        return;
+      }
+      capture.samples.set(chunk, capture.used);
+      capture.used += chunk.length;
+      if (capture.approximate === null) capture.approximate = findMarker(capture);
+      if (capture.approximate === null) {
+        if (capture.used >= 30 * rate) stopMicrophone("Մեկնարկային ազդանշան չգտնվեց։");
+        return;
+      }
+      if (!capture.pixels) {
+        if (capture.used < capture.approximate + prefixSamples + 3 * detectStep) return;
+        const start = alignMarker(capture.samples, capture.approximate, capture.used);
+        const modeAt = start + marker.length * frame;
+        const mode = classify(capture.samples, modeAt, frame);
+        const check = classify(capture.samples, modeAt + frame, frame);
+        if (mode < 0 || check !== 1 - mode) {
+          capture.approximate = null;
+          return;
+        }
+        const tagAt = modeAt + modeFrames * frame;
+        const newBand = bandMarker.every((bit, i) => classify(capture.samples, tagAt + i * frame, frame) === bit);
+        capture.start = start + (newBand ? prefixSamples : oldPrefix);
+        capture.band = newBand ? band : oldBand;
+        capture.tracks = mode ? 3 : 1;
+        capture.pixels = new Uint8Array(count * 3);
+        capture.profile = [];
+        capture.noise = [];
+        for (let row = 0; row < height; row++) {
+          const sine = capture.band.sine[row];
+          const cosine = capture.band.cosine[row];
+          const a = magnitude(capture.samples, capture.start - 3 * frame, sine, cosine);
+          const b = magnitude(capture.samples, capture.start - 2 * frame, sine, cosine);
+          const quiet = capture.start - (calibrationFrames + 1) * frame;
+          capture.profile.push((a + b) / 2);
+          capture.noise.push(newBand ? magnitude(capture.samples, quiet, sine, cosine) : 0);
+        }
+        $("mic-status").textContent = "Ազդանշանը գտնվել է։ Պատկերը ստացվում է։";
+      }
+      const total = width * capture.tracks;
+      const ready = Math.min(total, Math.floor((capture.used - capture.start) / frame));
+      if (ready === capture.column) return;
+      while (capture.column < ready) {
+        const col = capture.column % width;
+        const color = Math.floor(capture.column / width);
+        const at = capture.start + capture.column * frame;
+        for (let row = 0; row < height; row++) {
+          const reference = Math.max(0.00015, capture.profile[row]);
+          const noise = capture.noise[row];
+          const amplitude = magnitude(capture.samples, at, capture.band.sine[row], capture.band.cosine[row]);
+          const floor = Math.max(reference * 0.035, noise * 2.35);
+          const clean = Math.sqrt(Math.max(0, amplitude ** 2 - noise ** 2));
+          const value = amplitude < floor ? 0 : Math.min(255, Math.round(255 * clean / reference));
+          const i = (row * width + col) * 3;
+          if (capture.tracks === 1) capture.pixels.fill(value, i, i + 3);
+          else capture.pixels[i + color] = value;
+        }
+        capture.column++;
+      }
+      show(result, capture.pixels);
+      if (capture.column === total) {
+        $("save-png").href = result.toDataURL("image/png");
+        $("save-png").hidden = false;
+        stopMicrophone("Պատկերը ստացվել է։");
+      } else {
+        const ctx = result.getContext("2d");
+        ctx.fillStyle = "#ffdf49";
+        ctx.fillRect(capture.column % width, 0, 1, height);
+      }
+    }
+
+    const captureCode = [
+      "class Capture extends AudioWorkletProcessor {",
+      "  constructor() { super(); this.block = new Float32Array(2048); this.used = 0; }",
+      "  process(inputs) {",
+      "    const input = inputs[0][0];",
+      "    if (!input) return true;",
+      "    for (const sample of input) {",
+      "      this.block[this.used++] = sample;",
+      "      if (this.used === this.block.length) {",
+      "        this.port.postMessage(this.block, [this.block.buffer]);",
+      "        this.block = new Float32Array(2048); this.used = 0;",
+      "      }",
+      "    }",
+      "    return true;",
+      "  }",
+      "}",
+      "registerProcessor('capture', Capture);"
+    ].join("\n");
+
+    function stopMicrophone(message = "") {
+      if (!mic) return;
+      const capture = mic;
+      mic = null;
+      clearTimeout(capture.timeout);
+      if (capture.stream) {
+        for (const track of capture.stream.getTracks()) track.stop();
+      }
+      if (capture.context.state !== "closed") capture.context.close().catch(() => {});
+      $("mic").textContent = "Լսել խոսափողով";
+      $("mic-status").textContent = message;
+    }
+
+    $("mic").onclick = async () => {
+      if (mic) {
+        stopMicrophone("Լսումը դադարեցվել է։");
+        return;
+      }
+      if (!navigator.mediaDevices?.getUserMedia || !window.AudioContext) {
+        $("mic-status").textContent = "Խոսափողն այստեղ հասանելի չէ։ Բացիր ֆայլը Chrome-ում կամ Edge-ում։";
+        return;
+      }
+      player.pause();
+      show(result, restored, false, 0);
+      $("channel").hidden = true;
+      $("save-png").hidden = true;
+      const context = new AudioContext({sampleRate: rate});
+      const capture = {
+        context, samples: new Float32Array(45 * rate), used: 0,
+        labels: [], search: 0, approximate: null, column: 0
+      };
+      mic = capture;
+      $("mic").textContent = "Դադարեցնել";
+      $("mic-status").textContent = "Թույլատրիր խոսափողի օգտագործումը։";
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({audio: {
+          channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false
+        }});
+        if (mic !== capture) {
+          for (const track of stream.getTracks()) track.stop();
+          return;
+        }
+        capture.stream = stream;
+        if (context.sampleRate !== rate) throw Error("48 kHz AudioContext unavailable");
+        let node;
+        if (context.audioWorklet && location.protocol !== "file:") {
+          const url = URL.createObjectURL(new Blob([captureCode], {type: "text/javascript"}));
+          try {
+            await context.audioWorklet.addModule(url);
+            if (mic !== capture) return;
+            node = new AudioWorkletNode(context, "capture");
+            node.port.onmessage = event => receive(capture, event.data);
+          } catch (error) {
+            console.warn(error.message);
+          } finally {
+            URL.revokeObjectURL(url);
+          }
+        }
+        if (mic !== capture) return;
+        if (!node) {
+          // Տեղական HTML ֆայլի համար որոշ դիտարկիչներ արգելում են Worklet-ը։
+          node = context.createScriptProcessor(2048, 1, 1);
+          node.onaudioprocess = event => receive(capture, event.inputBuffer.getChannelData(0));
+        }
+        const silence = context.createGain();
+        silence.gain.value = 0;
+        context.createMediaStreamSource(stream).connect(node).connect(silence).connect(context.destination);
+        await context.resume();
+        if (mic !== capture) return;
+        capture.timeout = setTimeout(() => stopMicrophone("Ազդանշանը չի ավարտվել։ Փորձիր նորից։"), 45000);
+        $("mic-status").textContent = "Սպասում է մեկնարկային ազդանշանին։ Հեռախոսով միացրու WAV-ը սկզբից։";
+      } catch {
+        if (mic === capture) stopMicrophone("Խոսափողը չբացվեց։ Ստուգիր դիտարկիչի թույլտվությունը։");
+      }
+    };
+
+    window.addEventListener("pagehide", () => stopMicrophone());
+    show(drawing, original);
+    show(result, restored);
+  </script>
+</body>
+</html>
